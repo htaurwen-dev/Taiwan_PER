@@ -8,7 +8,7 @@
 2. 明年預估指標：
    - 標準定義「明年預估本益比 (Forward P/E)」 = 台股目前總市值 / 預估明年台股盈餘
    - 依提問公式「預估明年台股盈餘 / 台股總市值」 = 明年預估盈餘殖利率 (Forward Earnings Yield)
-   （程式將同時輸出兩者，方便對照判讀）
+3. 列出三種估值情境門檻（偏低／正常／過高）與歷史最高、最低統計。
 """
 
 from __future__ import annotations
@@ -24,12 +24,15 @@ from typing import Any
 from urllib.request import Request, urlopen
 
 TWSE_BASE = "https://openapi.twse.com.tw/v1"
-USER_AGENT = "twse-pe-strategy-bot/1.0"
+USER_AGENT = "twse-pe-strategy-bot/1.1"
 
-# 預設估值區間門檻（以標準 Forward P/E 倍數為準，可依個人風險偏好調整）
-DEFAULT_CHEAP_PE = 14.0      # 低於 14 倍：偏低估／積極加碼區
-DEFAULT_FAIR_HIGH_PE = 18.0  # 14 ~ 18 倍：合理區間／定期定額或持有
-                             # 高於 18 倍：偏高估／分批減碼或提高現金水位
+# 預設估值區間門檻（以明年預估本益比 Forward P/E 為準，可透過環境變數調整）
+DEFAULT_CHEAP_PE = 14.0      # 1. 本益比偏低：< 14.0 倍
+DEFAULT_FAIR_HIGH_PE = 18.0  # 2. 本益比正常：14.0 ~ 18.0 倍；3. 本益比過高：> 18.0 倍
+
+# 台股大盤長期歷史本益比參考區間（供累積初期對照）
+LONG_TERM_REF_LOW_PE = 13.0
+LONG_TERM_REF_HIGH_PE = 23.0
 
 
 def fetch_json(endpoint: str, timeout: int = 30) -> list[dict[str, Any]]:
@@ -69,10 +72,7 @@ def compute_market_metrics(
     revenues: list[dict[str, Any]] | None = None,
     custom_growth_rate: float | None = None,
 ) -> dict[str, Any]:
-    """
-    計算台股總市值、推算近四季總盈餘、目前本益比、明年預估盈餘與策略訊號。
-    """
-    # 1. 建立各股已發行普通股股數對照表 (t187ap03_L)
+    """計算台股總市值、推算近四季總盈餘、目前本益比、明年預估盈餘與策略訊號。"""
     shares_map: dict[str, float] = {}
     for row in companies:
         code = str(row.get("公司代號", "")).strip()
@@ -82,7 +82,6 @@ def compute_market_metrics(
         if shares and shares > 0:
             shares_map[code] = shares
 
-    # 2. 建立各股收盤價對照表 (STOCK_DAY_ALL)
     price_map: dict[str, float] = {}
     trade_date = ""
     for row in prices:
@@ -95,7 +94,6 @@ def compute_market_metrics(
         if not trade_date and row.get("Date"):
             trade_date = str(row["Date"]).strip()
 
-    # 3. 建立各股本益比對照表 (BWIBBU_ALL)
     pe_map: dict[str, float] = {}
     for row in valuations:
         code = str(row.get("Code", "")).strip()
@@ -105,7 +103,6 @@ def compute_market_metrics(
         if pe and pe > 0:
             pe_map[code] = pe
 
-    # 4. 加總全市場市值與推算盈餘
     total_market_cap = 0.0
     total_ttm_earnings = 0.0
     counted_stocks = 0
@@ -121,15 +118,12 @@ def compute_market_metrics(
 
         pe = pe_map.get(code)
         if pe and pe > 0:
-            # 個股盈餘 = 個股市值 / 個股本益比
-            earnings = mcap / pe
-            total_ttm_earnings += earnings
+            total_ttm_earnings += mcap / pe
             profitable_stocks += 1
 
     if total_ttm_earnings <= 0 or total_market_cap <= 0:
         raise RuntimeError("無法計算有效的總市值或總盈餘，請檢查資料來源。")
 
-    # 5. 決定明年盈餘成長率 (g)
     auto_yoy_rate: float | None = None
     if revenues:
         curr_rev_sum = 0.0
@@ -150,32 +144,24 @@ def compute_market_metrics(
         growth_rate = custom_growth_rate
         growth_source = "手動設定參數 (GROWTH_RATE)"
     elif auto_yoy_rate is not None:
-        # 以全市場最新月營收年增率作為保守盈餘成長參考（限制在 -30% ~ +50% 合理區間）
         growth_rate = max(-0.30, min(0.50, auto_yoy_rate))
         growth_source = "上市全體最新月營收年增率 (t187ap05_L)"
     else:
         growth_rate = 0.08
         growth_source = "預設年成長率 (+8.0%)"
 
-    # 6. 核心策略公式計算
-    # 公式 1：台股目前總市值 / 台股目前盈餘 = 台股目前本益比
     current_pe = total_market_cap / total_ttm_earnings
-
-    # 公式 2：預估明年台股盈餘
     estimated_next_year_earnings = total_ttm_earnings * (1.0 + growth_rate)
-
-    # 標準明年預估本益比 (Forward P/E) = 台股目前總市值 / 預估明年台股盈餘
     forward_pe = total_market_cap / estimated_next_year_earnings
-
-    # 提問算式 (預估明年台股盈餘 / 台股目前總市值) = 明年預估盈餘殖利率 (Forward Earnings Yield)
     forward_earnings_yield = estimated_next_year_earnings / total_market_cap
 
-    # 7. 產生投資策略訊號
+    cheap_pe = float(os.getenv("CHEAP_PE", DEFAULT_CHEAP_PE))
+    fair_high_pe = float(os.getenv("FAIR_HIGH_PE", DEFAULT_FAIR_HIGH_PE))
     signal, action = evaluate_strategy_signal(
         forward_pe=forward_pe,
         current_pe=current_pe,
-        cheap_pe=float(os.getenv("CHEAP_PE", DEFAULT_CHEAP_PE)),
-        fair_high_pe=float(os.getenv("FAIR_HIGH_PE", DEFAULT_FAIR_HIGH_PE)),
+        cheap_pe=cheap_pe,
+        fair_high_pe=fair_high_pe,
     )
 
     return {
@@ -192,6 +178,8 @@ def compute_market_metrics(
         "estimated_next_year_earnings_trillion": estimated_next_year_earnings / 1e12,
         "forward_pe": forward_pe,
         "forward_earnings_yield_pct": forward_earnings_yield * 100.0,
+        "cheap_pe": cheap_pe,
+        "fair_high_pe": fair_high_pe,
         "signal": signal,
         "action": action,
     }
@@ -206,22 +194,22 @@ def evaluate_strategy_signal(
     """依據明年預估本益比區間產生操作建議。"""
     if forward_pe < cheap_pe:
         return (
-            "偏低估（買進／加碼訊號）",
-            f"明年預估本益比 {forward_pe:.2f}x 低於門檻 {cheap_pe:.1f}x，具安全邊際，建議分批加碼台股大盤（如 0050 / 006208）。",
+            "1. 本益比偏低（買進／加碼訊號）",
+            f"明年預估本益比 {forward_pe:.2f}x 低於 {cheap_pe:.1f}x，具安全邊際，建議分批加碼台股大盤（如 0050 / 006208）。",
         )
     if forward_pe <= fair_high_pe:
         return (
-            "合理區間（持有／定期定額）",
-            f"明年預估本益比 {forward_pe:.2f}x 位於 {cheap_pe:.1f}x–{fair_high_pe:.1f}x 合理區間，建議維持紀律定期定額或續抱。",
+            "2. 本益比正常（持有／定期定額）",
+            f"明年預估本益比 {forward_pe:.2f}x 位於 {cheap_pe:.1f}x–{fair_high_pe:.1f}x 正常區間，建議維持紀律定期定額或續抱。",
         )
     return (
-        "偏高估（減碼／保留現金）",
-        f"明年預估本益比 {forward_pe:.2f}x 高於警戒線 {fair_high_pe:.1f}x（目前本益比 {current_pe:.2f}x），建議停止單筆追高並分批調節部位。",
+        "3. 本益比過高（減碼／保留現金）",
+        f"明年預估本益比 {forward_pe:.2f}x 高於 {fair_high_pe:.1f}x（目前本益比 {current_pe:.2f}x），建議停止單筆追高並分批調節部位。",
     )
 
 
-def append_history_csv(result: dict[str, Any], csv_path: Path) -> None:
-    """將每日計算結果寫入 CSV 歷史紀錄（若同日已存在則覆寫更新）。"""
+def append_history_csv(result: dict[str, Any], csv_path: Path) -> list[dict[str, str]]:
+    """將每日計算結果寫入 CSV 歷史紀錄（若同日已存在則覆寫更新），並回傳完整歷史清單。"""
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
         "run_date",
@@ -252,9 +240,45 @@ def append_history_csv(result: dict[str, Any], csv_path: Path) -> None:
         writer.writeheader()
         writer.writerows(existing_rows)
 
+    return existing_rows
 
-def format_markdown_report(result: dict[str, Any]) -> str:
+
+def summarize_history(history_rows: list[dict[str, str]]) -> dict[str, Any]:
+    """從 data/history.csv 計算追蹤期間的本益比歷史最高與最低。"""
+    valid_curr: list[tuple[float, str]] = []
+    valid_fwd: list[tuple[float, str]] = []
+    for row in history_rows:
+        d = row.get("run_date", "")
+        c_pe = to_float(row.get("current_pe"))
+        f_pe = to_float(row.get("forward_pe"))
+        if c_pe is not None:
+            valid_curr.append((c_pe, d))
+        if f_pe is not None:
+            valid_fwd.append((f_pe, d))
+
+    return {
+        "days_tracked": len(history_rows),
+        "curr_max": max(valid_curr, key=lambda x: x[0]) if valid_curr else None,
+        "curr_min": min(valid_curr, key=lambda x: x[0]) if valid_curr else None,
+        "fwd_max": max(valid_fwd, key=lambda x: x[0]) if valid_fwd else None,
+        "fwd_min": min(valid_fwd, key=lambda x: x[0]) if valid_fwd else None,
+    }
+
+
+def format_markdown_report(result: dict[str, Any], history_stats: dict[str, Any]) -> str:
     """產生適合終端機與 GitHub Actions Step Summary 的 Markdown 報告。"""
+    cheap_pe = result["cheap_pe"]
+    fair_high_pe = result["fair_high_pe"]
+    est_earn = result["estimated_next_year_earnings_trillion"]
+
+    cheap_mcap = est_earn * cheap_pe
+    high_mcap = est_earn * fair_high_pe
+
+    curr_max_str = f"{history_stats['curr_max'][0]:.2f} 倍 ({history_stats['curr_max'][1]})" if history_stats["curr_max"] else "N/A"
+    curr_min_str = f"{history_stats['curr_min'][0]:.2f} 倍 ({history_stats['curr_min'][1]})" if history_stats["curr_min"] else "N/A"
+    fwd_max_str = f"{history_stats['fwd_max'][0]:.2f} 倍 ({history_stats['fwd_max'][1]})" if history_stats["fwd_max"] else "N/A"
+    fwd_min_str = f"{history_stats['fwd_min'][0]:.2f} 倍 ({history_stats['fwd_min'][1]})" if history_stats["fwd_min"] else "N/A"
+
     return f"""## 台股大盤估值與預估本益比策略報告 ({result['run_date']})
 
 - **資料交易日 (TWSE)**：`{result['twse_trade_date']}`
@@ -268,11 +292,26 @@ def format_markdown_report(result: dict[str, Any]) -> str:
 | 台股目前盈餘 (TTM) | {result['total_ttm_earnings_trillion']:.2f} 兆元 | 依個股市值 ÷ 個股本益比推算加總 |
 | **台股目前本益比 (Trailing P/E)** | **{result['current_pe']:.2f} 倍** | `目前總市值 ÷ 目前盈餘` |
 | 明年盈餘成長率假設 | {result['growth_rate_pct']:+.2f}% | 來源：{result['growth_source']} |
-| 預估明年台股盈餘 | {result['estimated_next_year_earnings_trillion']:.2f} 兆元 | `目前盈餘 × (1 + 成長率)` |
+| 預估明年台股盈餘 | {est_earn:.2f} 兆元 | `目前盈餘 × (1 + 成長率)` |
 | **明年預估本益比 (Forward P/E)** | **{result['forward_pe']:.2f} 倍** | `目前總市值 ÷ 預估明年盈餘` |
-| **明年預估盈餘 / 總市值 (E/P)** | **{result['forward_earnings_yield_pct']:.2f}%** | 盈餘殖利率（即提問算式 `預估明年盈餘 ÷ 總市值`） |
+| **明年預估盈餘 / 總市值 (E/P)** | **{result['forward_earnings_yield_pct']:.2f}%** | 盈餘殖利率（`預估明年盈餘 ÷ 總市值`） |
 
-### 2. 策略訊號：{result['signal']}
+### 2. 三種本益比情境標準（以明年預估本益比計算）
+
+| 情境分類 | 本益比門檻 | 對應台股總市值（依預估盈餘 {est_earn:.2f} 兆元） | 建議操作 |
+| :--- | :---: | :---: | :--- |
+| **1. 本益比偏低** | `< {cheap_pe:.1f} 倍` | `< {cheap_mcap:.2f} 兆元` | 具安全邊際，分批買進／加碼 |
+| **2. 本益比正常** | `{cheap_pe:.1f} ~ {fair_high_pe:.1f} 倍` | `{cheap_mcap:.2f} ~ {high_mcap:.2f} 兆元` | 維持定期定額／續抱 |
+| **3. 本益比過高** | `> {fair_high_pe:.1f} 倍` | `> {high_mcap:.2f} 兆元` | 停止追高，分批減碼／保留現金 |
+
+### 3. 歷史最高與最低統計
+
+- **本專案追蹤期間（共 `{history_stats['days_tracked']}` 個紀錄日）**：
+  - 目前本益比：**歷史最高 `{curr_max_str}`** ｜ **歷史最低 `{curr_min_str}`**
+  - 明年預估本益比：**歷史最高 `{fwd_max_str}`** ｜ **歷史最低 `{fwd_min_str}`**
+- **台股大盤長期歷史參考區間**：約 `{LONG_TERM_REF_LOW_PE:.0f} 倍`（低估區）至 `{LONG_TERM_REF_HIGH_PE:.0f} 倍`（高檔區）。
+
+### 4. 今日策略訊號：{result['signal']}
 
 > {result['action']}
 """
@@ -323,11 +362,11 @@ def main() -> None:
         custom_growth_rate=args.growth_rate,
     )
 
-    append_history_csv(result, args.output_csv)
-    report_md = format_markdown_report(result)
+    history_rows = append_history_csv(result, args.output_csv)
+    history_stats = summarize_history(history_rows)
+    report_md = format_markdown_report(result, history_stats)
     print(report_md)
 
-    # 若在 GitHub Actions 環境中，同步寫入 Step Summary 面板
     summary_file = os.getenv("GITHUB_STEP_SUMMARY")
     if summary_file:
         with open(summary_file, "a", encoding="utf-8") as f:
