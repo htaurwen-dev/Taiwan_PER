@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """
-台股歷史本益比偏低策略回測程式 (Historical P/E Low-Valuation Backtester)
+台股歷史本益比偏低策略回測程式 (Historical P/E Low-Valuation Backtester - 含除權息與分割還原)
 專為 GitHub Actions 執行設計，使用 TWSE OpenAPI + FinMind 免費資料集。
 
-策略規則（無未來函數 Rolling Window 回測）：
-- 每檔股票於交易日 t，僅使用「t 日以前」的滾動歷史本益比計算 P25（偏低門檻）與 P50（中位數）。
-- 買進：當個股當日 PER > 0 且 PER <= 歷史滾動 P25 時進場（若仍有現金槽位）。
-- 賣出：當個股估值修復至「PER >= 歷史滾動 P50（中位數）」或出現虧損（PER <= 0）時出場。
-- 交易成本：單邊手續費 0.1425%（買賣各一次）＋ 賣出證交稅 0.3%。
-- 對照基準：同期買進持有 0050（元大台灣50）。
+改進重點：
+1. 價格還原：自動抓取 FinMind `TaiwanStockDividendResult`（除權息）與 `TaiwanStockSplitPrice`（股票分割），
+   並針對單日異常跳空個股自動補查 `TaiwanStockCapitalReductionReferencePrice`（減資）與
+   `TaiwanStockParValueChange`（面額變更），進行向後復權（Backward Adjustment），
+   確保 0050（含 1 拆 4 分割）與個股報酬率包含完整配息與分割還原。
+2. 無未來函數 Rolling Window 回測：
+   - 買進：當個股當日 PER > 0 且 PER <= 歷史滾動 P25。
+   - 賣出：當個股 PER >= 歷史滾動 P50（中位數）或出現虧損（PER <= 0）。
+   - 交易成本：單邊手續費 0.1425%（買賣各一次）＋ 賣出證交稅 0.3%。
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ from urllib.request import Request, urlopen
 
 TWSE_BASE = "https://openapi.twse.com.tw/v1"
 FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
-USER_AGENT = "twse-pe-backtester/1.0"
+USER_AGENT = "twse-pe-backtester/2.0"
 
 BUY_FEE_RATE = 0.001425
 SELL_FEE_RATE = 0.001425 + 0.003  # 手續費 + 證交稅
@@ -104,6 +107,102 @@ def fetch_finmind_series(dataset: str, stock_id: str, start_date: str, token: st
     return payload.get("data", [])
 
 
+def extract_adjustment_events(rows: list[dict[str, Any]]) -> list[tuple[str, float]]:
+    """從除權息／分割／減資／面額變更資料表提取 (事件日期, after/before 調整係數)。"""
+    events: list[tuple[str, float]] = []
+    for r in rows:
+        d = str(r.get("date", "")).strip()
+        before_p = to_float(r.get("before_price"))
+        after_p = to_float(r.get("after_price"))
+        if d and before_p and after_p and before_p > 0 and after_p > 0:
+            events.append((d, after_p / before_p))
+    return events
+
+
+def apply_backward_adjustment(
+    raw_prices: dict[str, float],
+    events: list[tuple[str, float]],
+) -> dict[str, float]:
+    """
+    向後復權（Backward Adjustment）：
+    針對發生於日期 d_event 的除權息或分割事件，將所有 d < d_event 的歷史收盤價
+    乘上 (after_price / before_price)，使事件前後價格序列連續無斷層。
+    """
+    if not raw_prices or not events:
+        return dict(raw_prices)
+
+    sorted_dates = sorted(raw_prices.keys())
+    sorted_events = sorted(events, key=lambda x: x[0])
+
+    adjusted: dict[str, float] = {}
+    cum_factor = 1.0
+    ev_idx = len(sorted_events) - 1
+
+    for d in reversed(sorted_dates):
+        while ev_idx >= 0 and sorted_events[ev_idx][0] > d:
+            cum_factor *= sorted_events[ev_idx][1]
+            ev_idx -= 1
+        adjusted[d] = raw_prices[d] * cum_factor
+
+    return adjusted
+
+
+def has_unexplained_jump(adj_prices: dict[str, float]) -> bool:
+    """偵測還原後是否仍有單日超過 ±35% 的異常跳空（可能為減資或面額變更）。"""
+    dates = sorted(adj_prices.keys())
+    for i in range(1, len(dates)):
+        prev_p = adj_prices[dates[i - 1]]
+        curr_p = adj_prices[dates[i]]
+        if prev_p > 0:
+            chg = (curr_p - prev_p) / prev_p
+            if chg > 0.35 or chg < -0.35:
+                return True
+    return False
+
+
+def fetch_adjusted_price_map(
+    code: str,
+    fetch_start: str,
+    token: str = "",
+    sleep_sec: float = 0.3,
+) -> dict[str, float]:
+    """抓取個股或 ETF 的收盤價並套用除權息與分割向後復權。"""
+    px_rows = fetch_finmind_series("TaiwanStockPrice", code, fetch_start, token=token)
+    time.sleep(sleep_sec)
+    raw_prices: dict[str, float] = {}
+    for r in px_rows:
+        d = r.get("date")
+        c = to_float(r.get("close"))
+        if d and c and c > 0:
+            raw_prices[d] = c
+
+    if not raw_prices:
+        return {}
+
+    events: list[tuple[str, float]] = []
+    for ds in ("TaiwanStockDividendResult", "TaiwanStockSplitPrice"):
+        try:
+            ev_rows = fetch_finmind_series(ds, code, fetch_start, token=token)
+            events.extend(extract_adjustment_events(ev_rows))
+            time.sleep(sleep_sec)
+        except Exception:
+            pass
+
+    adj_prices = apply_backward_adjustment(raw_prices, events)
+
+    if has_unexplained_jump(adj_prices):
+        for ds in ("TaiwanStockCapitalReductionReferencePrice", "TaiwanStockParValueChange"):
+            try:
+                ev_rows = fetch_finmind_series(ds, code, fetch_start, token=token)
+                events.extend(extract_adjustment_events(ev_rows))
+                time.sleep(sleep_sec)
+            except Exception:
+                pass
+        adj_prices = apply_backward_adjustment(raw_prices, events)
+
+    return adj_prices
+
+
 def run_backtest(
     stock_data: dict[str, dict[str, dict[str, float]]],
     benchmark_prices: dict[str, float],
@@ -114,10 +213,7 @@ def run_backtest(
     exit_pct: float = 50.0,
     initial_capital: float = 1_000_000.0,
 ) -> dict[str, Any]:
-    """
-    執行無未來函數的每日投資組合回測。
-    stock_data[code][date] = {"close": float, "per": float}
-    """
+    """執行無未來函數的每日投資組合回測（使用還原後收盤價）。"""
     all_dates = sorted(
         {
             d
@@ -143,7 +239,7 @@ def run_backtest(
     closed_trades: list[dict[str, Any]] = []
 
     for d in all_dates:
-        # 1. 檢查現有持股是否觸發賣出（估值回到中位數或轉虧損）
+        # 1. 檢查現有持股是否觸發賣出
         for code in list(positions.keys()):
             bar = stock_data[code].get(d)
             if not bar:
@@ -209,7 +305,7 @@ def run_backtest(
                     "cost_basis": alloc,
                 }
 
-        # 3. 盤後更新歷史 PE buffer（嚴格避免未來函數）
+        # 3. 盤後更新歷史 PE buffer
         for code, series in stock_data.items():
             bar = series.get(d)
             if bar and 0 < bar["per"] <= 300:
@@ -250,6 +346,7 @@ def run_backtest(
     win_trades = [t for t in closed_trades if t["pnl_pct"] > 0]
     win_rate_pct = (len(win_trades) / len(closed_trades) * 100.0) if closed_trades else 0.0
 
+    # 基準 0050 買進持有績效（使用還原權息與分割後的股價）
     bench_dates = [d for d in all_dates if d in benchmark_prices]
     bench_total_pct = None
     bench_cagr_pct = None
@@ -294,13 +391,13 @@ def format_backtest_report(res: dict[str, Any], top_n: int, cheap_pct: float, ex
     b_cagr = f"{res['bench_cagr_pct']:+.2f}%" if res["bench_cagr_pct"] is not None else "N/A"
     b_mdd = f"{res['bench_mdd_pct']:.2f}%" if res["bench_mdd_pct"] is not None else "N/A"
 
-    return f"""## 台股歷史本益比偏低策略・回測績效報告
+    return f"""## 台股歷史本益比偏低策略・回測績效報告（含除權息與分割還原）
 
 - **測試樣本**：台股市值前 `{top_n}` 大上市普通股
 - **回測期間**：`{res['start_date']}` ～ `{res['end_date']}`（共 `{res['trading_days']}` 個交易日）
-- **進出場規則**：`PER ≤ 滾動 P{cheap_pct:.0f}` 買進 ｜ `PER ≥ 滾動 P{exit_pct:.0f}` 賣出（已計入手續費與 0.3% 證交稅）
+- **進出場規則**：`PER ≤ 滾動 P{cheap_pct:.0f}` 買進 ｜ `PER ≥ 滾動 P{exit_pct:.0f}` 賣出（已計入手續費、0.3% 證交稅、除權息與分割減資還原）
 
-| 績效指標 | 本益比偏低策略 | 0050 買進持有 (對照) |
+| 績效指標 | 本益比偏低策略 | 0050 買進持有 (還原後對照) |
 | :--- | ---: | ---: |
 | 期末資產（期初 100 萬） | {res['final_equity']:,.0f} 元 | - |
 | **總報酬率** | **{res['total_return_pct']:+.2f}%** | {b_tot} |
@@ -313,14 +410,14 @@ def format_backtest_report(res: dict[str, Any], top_n: int, cheap_pct: float, ex
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="台股歷史本益比偏低策略回測")
-    parser.add_argument("--top-n", type=int, default=50, help="回測市值前 N 大個股（無 FinMind Token 建議 <= 100）")
+    parser = argparse.ArgumentParser(description="台股歷史本益比偏低策略回測（含除權息與分割還原）")
+    parser.add_argument("--top-n", type=int, default=50, help="回測市值前 N 大個股（無 Token 建議 <= 60）")
     parser.add_argument("--backtest-years", type=int, default=3, help="正式回測年數")
     parser.add_argument("--warmup-years", type=int, default=2, help="建立初始滾動本益比所需的暖機年數")
     parser.add_argument("--max-positions", type=int, default=10, help="最多同時持有幾檔")
     parser.add_argument("--cheap-pct", type=float, default=25.0, help="買進門檻百分位")
     parser.add_argument("--exit-pct", type=float, default=50.0, help="賣出門檻百分位")
-    parser.add_argument("--sleep", type=float, default=0.35)
+    parser.add_argument("--sleep", type=float, default=0.3)
     parser.add_argument("--mock-json", type=Path, default=None)
     args = parser.parse_args()
 
@@ -342,29 +439,21 @@ def main() -> None:
             try:
                 per_rows = fetch_finmind_series("TaiwanStockPER", code, fetch_start, token=token)
                 time.sleep(args.sleep)
-                px_rows = fetch_finmind_series("TaiwanStockPrice", code, fetch_start, token=token)
-                time.sleep(args.sleep)
+                adj_prices = fetch_adjusted_price_map(code, fetch_start, token=token, sleep_sec=args.sleep)
             except Exception as exc:
                 print(f"[警告] {code} 抓取失敗，略過：{exc}")
                 continue
 
             per_by_date = {r["date"]: to_float(r.get("PER")) or 0.0 for r in per_rows if r.get("date")}
             series: dict[str, dict[str, float]] = {}
-            for r in px_rows:
-                d = r.get("date")
-                c = to_float(r.get("close"))
-                if d and c and c > 0 and d in per_by_date:
-                    series[d] = {"close": c, "per": per_by_date[d]}
+            for d, adj_c in adj_prices.items():
+                if d in per_by_date:
+                    series[d] = {"close": adj_c, "per": per_by_date[d]}
             if series:
                 stock_data[code] = series
 
         try:
-            bench_rows = fetch_finmind_series("TaiwanStockPrice", "0050", bt_start, token=token)
-            for r in bench_rows:
-                d = r.get("date")
-                c = to_float(r.get("close"))
-                if d and c and c > 0:
-                    benchmark_prices[d] = c
+            benchmark_prices = fetch_adjusted_price_map("0050", bt_start, token=token, sleep_sec=args.sleep)
         except Exception as exc:
             print(f"[警告] 0050 基準資料抓取失敗：{exc}")
 
