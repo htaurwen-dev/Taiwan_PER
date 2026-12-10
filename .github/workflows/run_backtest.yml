@@ -1,0 +1,43 @@
+name: 台股歷史本益比策略回測 (Backtest)
+
+on:
+  workflow_dispatch:
+    inputs:
+      top_n:
+        description: '回測市值前幾大個股（無 FINMIND_TOKEN 建議填 50；有 Token 可填 150）'
+        required: true
+        default: '50'
+      backtest_years:
+        description: '回測年數'
+        required: true
+        default: '3'
+      cheap_pct:
+        description: '買進門檻（歷史百分位，例如 25 代表 P25）'
+        required: true
+        default: '25'
+      exit_pct:
+        description: '賣出門檻（歷史百分位，例如 50 代表中位數、75 代表 P75）'
+        required: true
+        default: '50'
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 簽出程式碼 (Checkout)
+        uses: actions/checkout@v4
+
+      - name: 設定 Python 環境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 執行策略歷史回測
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+        run: |
+          python3 backtest_top150_pe.py \
+            --top-n "${{ github.event.inputs.top_n }}" \
+            --backtest-years "${{ github.event.inputs.backtest_years }}" \
+            --cheap-pct "${{ github.event.inputs.cheap_pct }}" \
+            --exit-pct "${{ github.event.inputs.exit_pct }}"
