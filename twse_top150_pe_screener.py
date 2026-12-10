@@ -6,10 +6,11 @@
 功能：
 1. 計算全體上市普通股總市值，篩選出市值前 150 大個股。
 2. 抓取前 150 大個股過去 5 年每日歷史本益比（剔除 <= 0 虧損日）。
-3. 計算每檔個股的歷史最低 / P25(偏低門檻) / 中位數 / P75 / 最高本益比，
-   並依目前 TTM EPS 推算出「便宜價 (P25)」與「合理價 (中位數)」。
-4. 篩選出「目前股價 <= 便宜價（目前本益比 <= 5 年 P25）」的個股作為偏低提醒，
-   輸出至 GitHub Actions Summary 與 data/top150_pe_latest.csv。
+3. 串接 TWSE 月營收彙總表 (t187ap05_L)，計算最新月營收年增率 (YoY)。
+4. 雙重濾網篩選偏低提醒名單：
+   - 估值濾網：目前本益比 > 0（排除 TTM EPS 為負）且 <= 歷史 P25（目前股價 <= 便宜價）
+   - 基本面濾網：最新月營收年增率 >= 0%（排除營收衰退股，避免低本益比陷阱）
+5. 輸出至 GitHub Actions Summary 與 data/top150_pe_latest.csv。
 """
 
 from __future__ import annotations
@@ -28,11 +29,12 @@ from urllib.request import Request, urlopen
 
 TWSE_BASE = "https://openapi.twse.com.tw/v1"
 FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
-USER_AGENT = "twse-top150-pe-screener/1.0"
+USER_AGENT = "twse-top150-pe-screener/1.2"
 
 TOP_N = 150
 DEFAULT_LOOKBACK_YEARS = 5
 DEFAULT_CHEAP_PERCENTILE = 25.0  # 歷史第 25 百分位以下視為「本益比偏低（便宜區）」
+DEFAULT_MIN_REV_YOY = 0.0        # 最新月營收年增率門檻（>= 0% 代表排除營收衰退股）
 
 
 def fetch_json_url(url: str, headers: dict[str, str] | None = None, timeout: int = 30) -> Any:
@@ -74,10 +76,25 @@ def percentile(sorted_vals: list[float], p: float) -> float:
     return sorted_vals[f] + (k - f) * (sorted_vals[c] - sorted_vals[f])
 
 
+def build_revenue_yoy_map(revenues: list[dict[str, Any]]) -> dict[str, float]:
+    """從 TWSE 月營收彙總表 (t187ap05_L) 計算各公司最新月營收年增率 (%)。"""
+    yoy_map: dict[str, float] = {}
+    for row in revenues:
+        code = str(row.get("公司代號", "")).strip()
+        if not is_common_stock(code):
+            continue
+        curr_rev = to_float(row.get("營業收入-當月營收"))
+        prev_rev = to_float(row.get("營業收入-去年當月營收"))
+        if curr_rev is not None and prev_rev is not None and prev_rev > 0:
+            yoy_map[code] = ((curr_rev - prev_rev) / prev_rev) * 100.0
+    return yoy_map
+
+
 def get_top150_stocks(
     companies: list[dict[str, Any]],
     prices: list[dict[str, Any]],
     valuations: list[dict[str, Any]],
+    rev_yoy_map: dict[str, float],
     top_n: int = TOP_N,
 ) -> tuple[str, list[dict[str, Any]]]:
     """依最新總市值排序取得台股前 N 大上市普通股。"""
@@ -127,6 +144,7 @@ def get_top150_stocks(
                 "current_pe": v.get("pe"),
                 "dividend_yield": v.get("dy"),
                 "pb": v.get("pb"),
+                "rev_yoy_pct": rev_yoy_map.get(code),
             }
         )
 
@@ -156,7 +174,6 @@ def fetch_finmind_pe_history(
     pe_values: list[float] = []
     for r in rows:
         pe = to_float(r.get("PER"))
-        # 過濾虧損或極端異常離群值（例如 EPS 趨近 0 導致 PE > 300）
         if pe is not None and 0 < pe <= 300:
             pe_values.append(pe)
     return pe_values
@@ -166,10 +183,12 @@ def analyze_stock_valuation(
     stock: dict[str, Any],
     hist_pes: list[float],
     cheap_percentile: float = DEFAULT_CHEAP_PERCENTILE,
+    min_rev_yoy: float = DEFAULT_MIN_REV_YOY,
 ) -> dict[str, Any]:
-    """結合個股目前本益比與歷史本益比分布，計算便宜價與合理價。"""
+    """結合個股目前本益比、歷史本益比分布與營收年增率，計算便宜價並篩選提醒名單。"""
     curr_pe = stock["current_pe"]
     close = stock["close"]
+    rev_yoy = stock.get("rev_yoy_pct")
     valid_sorted = sorted(hist_pes)
 
     base = {
@@ -187,6 +206,7 @@ def analyze_stock_valuation(
         "discount_to_cheap_pct": None,
         "status": "資料不足／無正本益比",
         "is_cheap": False,
+        "excluded_by_rev": False,
     }
 
     if not curr_pe or curr_pe <= 0 or len(valid_sorted) < 60:
@@ -205,9 +225,18 @@ def analyze_stock_valuation(
     curr_pct = (rank_count / len(valid_sorted)) * 100.0
     discount_to_cheap_pct = ((cheap_price - close) / cheap_price) * 100.0
 
-    is_cheap = curr_pe <= p25_pe
-    if is_cheap:
-        status = "偏低（便宜區）"
+    pe_is_low = curr_pe <= p25_pe
+    rev_ok = rev_yoy is not None and rev_yoy >= min_rev_yoy
+
+    is_cheap = False
+    excluded_by_rev = False
+    if pe_is_low:
+        if rev_ok:
+            status = "偏低（便宜區且營收成長）"
+            is_cheap = True
+        else:
+            status = "本益比偏低（營收衰退排除）"
+            excluded_by_rev = True
     elif curr_pe <= p75_pe:
         status = "合理區間"
     else:
@@ -227,6 +256,7 @@ def analyze_stock_valuation(
             "discount_to_cheap_pct": discount_to_cheap_pct,
             "status": status,
             "is_cheap": is_cheap,
+            "excluded_by_rev": excluded_by_rev,
         }
     )
     return base
@@ -242,6 +272,7 @@ def write_results_csv(rows: list[dict[str, Any]], csv_path: Path) -> None:
         "market_cap_billion",
         "current_pe",
         "ttm_eps",
+        "rev_yoy_pct",
         "cheap_price",
         "fair_price",
         "discount_to_cheap_pct",
@@ -277,59 +308,76 @@ def format_markdown_report(
     trade_date: str,
     lookback_years: int,
     cheap_percentile: float,
+    min_rev_yoy: float,
     analyzed: list[dict[str, Any]],
 ) -> str:
     cheap_list = [r for r in analyzed if r["is_cheap"]]
     cheap_list.sort(key=lambda x: x["pe_percentile"])
+    excluded_list = [r for r in analyzed if r["excluded_by_rev"]]
 
     lines = [
         f"## 台股市值前 {len(analyzed)} 大・歷史本益比偏低提醒 ({run_date})",
         "",
         f"- **資料交易日 (TWSE)**：`{trade_date}`",
-        f"- **歷史回溯區間**：近 `{lookback_years}` 年（篩選門檻：目前本益比 ≤ 歷史第 `{cheap_percentile:.0f}` 百分位）",
-        f"- **今日符合偏低條件家數**：**`{len(cheap_list)}` 檔**",
+        f"- **篩選條件**：近 `{lookback_years}` 年本益比 `≤ P{cheap_percentile:.0f}`、TTM EPS > 0、且最新月營收年增率 `≥ {min_rev_yoy:+.1f}%`",
+        f"- **今日通過雙重濾網家數**：**`{len(cheap_list)}` 檔**（另有 `{len(excluded_list)}` 檔本益比偏低但因營收衰退已排除）",
         "",
-        f"### 1. 本益比偏低提醒名單（目前股價 ≤ 歷史 P{cheap_percentile:.0f} 便宜價）",
+        "### 1. 本益比偏低且營收成長提醒名單",
         "",
     ]
 
     if not cheap_list:
-        lines.append("> 今日市值前 150 大個股中，暫無個股落入歷史本益比偏低區間。")
+        lines.append("> 今日市值前 150 大個股中，暫無同時符合「本益比偏低」與「營收未衰退」的個股。")
     else:
         lines.extend(
             [
-                "| 市值排名 | 代號 | 名稱 | 收盤價 | 便宜價 (P25) | 合理價 (中位) | 折價空間 | 目前 PE | 歷史 P25 / 中位 / 最低 | 歷史百分位 | 殖利率 |",
-                "| :---: | :---: | :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |",
+                "| 市值排名 | 代號 | 名稱 | 收盤價 | 便宜價 (P25) | 合理價 (中位) | 折價空間 | 月營收 YoY | 目前 PE | 歷史 P25 / 中位 / 最低 | 百分位 | 殖利率 |",
+                "| :---: | :---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |",
             ]
         )
         for r in cheap_list:
             dy = f"{r['dividend_yield']:.2f}%" if r["dividend_yield"] is not None else "-"
+            yoy = f"{r['rev_yoy_pct']:+.1f}%" if r["rev_yoy_pct"] is not None else "-"
             lines.append(
                 f"| {r['mcap_rank']} | {r['code']} | {r['name']} | "
                 f"{r['close']:.2f} | **{r['cheap_price']:.2f}** | {r['fair_price']:.2f} | "
-                f"{r['discount_to_cheap_pct']:+.1f}% | {r['current_pe']:.2f} | "
+                f"{r['discount_to_cheap_pct']:+.1f}% | {yoy} | {r['current_pe']:.2f} | "
                 f"{r['cheap_pe_p25']:.1f} / {r['fair_pe_median']:.1f} / {r['hist_min_pe']:.1f} | "
                 f"P{r['pe_percentile']:.0f} | {dy} |"
             )
 
+    if excluded_list:
+        excluded_names = "、".join(
+            f"{r['code']} {r['name']} ({r['rev_yoy_pct']:+.1f}%)" if r["rev_yoy_pct"] is not None else f"{r['code']} {r['name']} (無營收資料)"
+            for r in excluded_list[:15]
+        )
+        lines.extend(
+            [
+                "",
+                "### 2. 已排除清單（本益比雖偏低，但最新月營收年減）",
+                f"- {excluded_names}" + ("⋯等" if len(excluded_list) > 15 else ""),
+            ]
+        )
+
     lines.extend(
         [
             "",
-            "### 2. 欄位與便宜價計算說明",
-            "- **推算 TTM EPS**：`目前收盤價 ÷ 目前本益比`。",
-            f"- **便宜價 (P{cheap_percentile:.0f})**：`推算 TTM EPS × 過去 {lookback_years} 年第 {cheap_percentile:.0f} 百分位本益比`（股價低於此價位，代表估值比過去 {100 - cheap_percentile:.0f}% 的時間更便宜）。",
+            "### 3. 欄位與便宜價計算說明",
+            "- **推算 TTM EPS**：`目前收盤價 ÷ 目前本益比`（僅保留正數，自動排除虧損股）。",
+            f"- **便宜價 (P{cheap_percentile:.0f})**：`推算 TTM EPS × 過去 {lookback_years} 年第 {cheap_percentile:.0f} 百分位本益比`。",
             "- **合理價 (中位)**：`推算 TTM EPS × 過去 5 年中位數本益比`。",
-            "- 完整 150 檔個股的便宜價、合理價與歷史高低本益比已儲存於 `data/top150_pe_latest.csv`。",
+            "- 完整 150 檔個股明細與排除原因皆已儲存於 `data/top150_pe_latest.csv`。",
         ]
     )
     return "\n".join(lines) + "\n"
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="台股市值前 150 大個股歷史本益比偏低提醒")
+    parser = argparse.ArgumentParser(description="台股市值前 150 大個股歷史本益比偏低提醒（含營收濾網）")
     parser.add_argument("--top-n", type=int, default=TOP_N)
     parser.add_argument("--years", type=int, default=DEFAULT_LOOKBACK_YEARS)
     parser.add_argument("--cheap-pct", type=float, default=DEFAULT_CHEAP_PERCENTILE)
+    parser.add_argument("--min-rev-yoy", type=float, default=DEFAULT_MIN_REV_YOY, help="最低月營收年增率門檻 (%%)，預設 0.0 排除衰退")
     parser.add_argument("--sleep", type=float, default=0.3, help="每次呼叫 FinMind 的間隔秒數")
     parser.add_argument("--output-csv", type=Path, default=Path("data/top150_pe_latest.csv"))
     parser.add_argument("--mock-json", type=Path, default=None, help="離線測試用 JSON")
@@ -345,14 +393,19 @@ def main() -> None:
         companies = payload["companies"]
         prices = payload["prices"]
         valuations = payload["valuations"]
+        revenues = payload.get("revenues", [])
         mock_hist = payload["hist_pe"]
     else:
         companies = fetch_json_url(f"{TWSE_BASE}/opendata/t187ap03_L")
         prices = fetch_json_url(f"{TWSE_BASE}/exchangeReport/STOCK_DAY_ALL")
         valuations = fetch_json_url(f"{TWSE_BASE}/exchangeReport/BWIBBU_ALL")
+        revenues = fetch_json_url(f"{TWSE_BASE}/opendata/t187ap05_L")
         mock_hist = None
 
-    trade_date, top_stocks = get_top150_stocks(companies, prices, valuations, top_n=args.top_n)
+    rev_yoy_map = build_revenue_yoy_map(revenues)
+    trade_date, top_stocks = get_top150_stocks(
+        companies, prices, valuations, rev_yoy_map=rev_yoy_map, top_n=args.top_n
+    )
 
     analyzed: list[dict[str, Any]] = []
     for stock in top_stocks:
@@ -367,7 +420,14 @@ def main() -> None:
                 hist_pes = []
             time.sleep(args.sleep)
 
-        analyzed.append(analyze_stock_valuation(stock, hist_pes, cheap_percentile=args.cheap_pct))
+        analyzed.append(
+            analyze_stock_valuation(
+                stock,
+                hist_pes,
+                cheap_percentile=args.cheap_pct,
+                min_rev_yoy=args.min_rev_yoy,
+            )
+        )
 
     write_results_csv(analyzed, args.output_csv)
     report_md = format_markdown_report(
@@ -375,6 +435,7 @@ def main() -> None:
         trade_date=trade_date,
         lookback_years=args.years,
         cheap_percentile=args.cheap_pct,
+        min_rev_yoy=args.min_rev_yoy,
         analyzed=analyzed,
     )
     print(report_md)
