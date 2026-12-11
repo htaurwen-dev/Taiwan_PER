@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-S&P 500 (SPY) 週線 MACD + 提前進場定期定額策略回測程式
+S&P 500 (SPY) 50% 長期底倉 + 50% 週線 MACD／提前進場定期定額回測程式
 資料來源：
 - SPY 日線還原 OHLC (yfinance，含配息與分割還原)
 - S&P 500 歷史本益比 (datasets/s-and-p-500 Shiller 月頻資料)
 
 交易規則（於每週五收盤計算訊號，無未來函數）：
-1. 空手且尚未啟動提前進場時：若出現「S&P 500 本益比 <= 滾動 P30」或「週線 CCI(20) < -100」，
-   啟動「提前進場定期定額」模式，並於當週買進 5% 倉位。
-2. 處於提前進場定期定額模式期間：每週持續買進 5% 倉位（上限 100%）。
-3. 週線 MACD(12, 26, 9) 黃金交叉（DIF 上穿 DEA）：買滿剩餘資金至 100% 持股。
-4. 週線 MACD(12, 26, 9) 死亡交叉（DIF 下穿 DEA）：全部清倉出場（持股 0%，重設提前進場狀態，轉抱 2% 年息現金）。
-同時對照「純週線 MACD 策略（無提前進場）」與「SPY 買進持有」。
+- 核心底倉（預設 50%）：永遠長期持有不動，吃滿大盤長線複利。
+- 機動部位（其餘 50% 資金，總持股介於 50% ~ 100%）：
+  1. 僅持有底倉 (50%) 且尚未啟動提前進場時：若出現「S&P 500 本益比 <= 滾動 P30」
+     或「週線 CCI(20) < -100」，啟動提前定期定額，每週買進 5% 總資金（50% -> 55% -> ...）。
+  2. 週線 MACD(12, 26, 9) 黃金交叉：買滿剩餘資金至 100% 持股。
+  3. 週線 MACD(12, 26, 9) 死亡交叉：減碼出場 50% 機動部位（持股降回 50% 底倉，現金轉抱 2% 年息）。
+同時對照「純週線 MACD（無提前進場、無底倉）」與「SPY 100% 買進持有」。
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ import numpy as np
 import pandas as pd
 
 SHILLER_CSV_URL = "https://raw.githubusercontent.com/datasets/s-and-p-500/main/data/data.csv"
-USER_AGENT = "sp500-macd-cci-backtester/1.1"
+USER_AGENT = "sp500-macd-cci-backtester/1.2"
 CASH_ANNUAL_RATE = 0.02
 
 
@@ -138,6 +139,7 @@ def calc_metrics(equity: list[float], weeks: int) -> dict[str, float]:
 def run_backtest(
     df: pd.DataFrame,
     backtest_years: int = 20,
+    core_alloc: float = 0.50,
     weekly_step: float = 0.05,
     cci_threshold: float = -100.0,
 ) -> dict[str, Any]:
@@ -149,7 +151,7 @@ def run_backtest(
     weekly_cash_ret = (1.0 + CASH_ANNUAL_RATE) ** (1.0 / 52.0) - 1.0
 
     eq_hybrid = [10_000.0]
-    pos_hybrid = 0.0
+    pos_hybrid = core_alloc  # 起始即持有長期底倉 (50%)
     early_dca_active = False
 
     early_starts = 0
@@ -180,15 +182,17 @@ def run_backtest(
         is_golden = difs[i] >= deas[i] and difs[i - 1] < deas[i - 1]
         is_death = difs[i] < deas[i] and difs[i - 1] >= deas[i - 1]
 
+        # 純 MACD 對照策略（0% <-> 100%）
         if is_golden or (i == 1 and difs[i] >= deas[i]):
             pos_macd_only = 1.0
         elif is_death:
             pos_macd_only = 0.0
 
+        # 本策略：核心底倉 50% 長期持有 + 50% 機動部位
         if is_death:
-            if pos_hybrid > 0 or early_dca_active:
+            if pos_hybrid > core_alloc or early_dca_active:
                 death_triggers += 1
-            pos_hybrid = 0.0
+            pos_hybrid = core_alloc  # 死叉只出機動部位，保留 50% 長期底倉
             early_dca_active = False
         elif is_golden or (i == 1 and difs[i] >= deas[i]):
             if pos_hybrid < 1.0:
@@ -217,6 +221,7 @@ def run_backtest(
         "start_date": valid.index[0].strftime("%Y-%m-%d"),
         "end_date": valid.index[-1].strftime("%Y-%m-%d"),
         "weeks": weeks,
+        "core_alloc_pct": core_alloc * 100.0,
         "weekly_step_pct": weekly_step * 100.0,
         "cci_threshold": cci_threshold,
         "early_starts": early_starts,
@@ -237,16 +242,17 @@ def format_report(res: dict[str, Any], use_cape: bool) -> str:
     b = res["bh"]
     pe_mode = "Shiller CAPE (PE10)" if use_cape else "Trailing P/E"
 
-    return f"""## S&P 500 (SPY) 週線 MACD + 提前進場定期定額・回測報告
+    return f"""## S&P 500 (SPY) {res['core_alloc_pct']:.0f}% 底倉 + 週線 MACD／提前定期定額・回測報告
 
 - **回測期間**：`{res['start_date']}` ～ `{res['end_date']}`（共 `{res['weeks']}` 週 / 約 `{res['weeks']/52:.1f}` 年）
 - **進出場規則**：
+  - 長期底倉：永遠持有 `{res['core_alloc_pct']:.0f}%`（不因死叉賣出）
   - 啟動提前定期定額：`{pe_mode} ≤ 滾動 P30` **OR** `週線 CCI(20) < {res['cci_threshold']:.0f}` → 每週買進 `{res['weekly_step_pct']:.1f}%`
   - 買滿條件：週線 `MACD(12,26,9) 黃金交叉` 買滿剩餘資金至 `100%`
-  - 出場條件：週線 `MACD(12,26,9) 死亡交叉` 全部清倉（轉抱 2% 年息現金）
-- **訊號統計**：啟動提前定期定額 `{res['early_starts']}` 次（共執行 `{res['early_dca_weeks']}` 週；本益比 `{res['pe_triggers']}` 次／CCI `{res['cci_triggers']}` 次）｜MACD 金叉 `{res['golden_triggers']}` 次｜MACD 死叉 `{res['death_triggers']}` 次
+  - 出場條件：週線 `MACD(12,26,9) 死亡交叉` 減碼回 `{res['core_alloc_pct']:.0f}%` 底倉（其餘現金享 2% 年息）
+- **訊號統計**：啟動提前定期定額 `{res['early_starts']}` 次（共執行 `{res['early_dca_weeks']}` 週；本益比 `{res['pe_triggers']}` 次／CCI `{res['cci_triggers']}` 次）｜MACD 金叉 `{res['golden_triggers']}` 次｜MACD 死叉減碼 `{res['death_triggers']}` 次
 
-| 績效指標（期初 $10,000） | 本策略（提前定期定額 + MACD） | 純週線 MACD（無提前進場） | SPY 買進持有 (Buy & Hold) |
+| 績效指標（期初 $10,000） | 本策略（50% 底倉 + 50% 機動） | 純週線 MACD（0%～100%） | SPY 100% 買進持有 |
 | :--- | ---: | ---: | ---: |
 | 期末總資產 | **${h['final']:,.0f}** | ${m['final']:,.0f} | ${b['final']:,.0f} |
 | **總報酬率** | **{h['total_ret_pct']:+.2f}%** | {m['total_ret_pct']:+.2f}% | {b['total_ret_pct']:+.2f}% |
@@ -257,8 +263,9 @@ def format_report(res: dict[str, Any], use_cape: bool) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="S&P 500 週線 MACD + 提前進場定期定額回測")
+    parser = argparse.ArgumentParser(description="S&P 500 50% 底倉 + 週線 MACD／提前進場定期定額回測")
     parser.add_argument("--years", type=int, default=20, help="回測年數（預設 20 年）")
+    parser.add_argument("--core-alloc", type=float, default=0.50, help="長期持有底倉比例（0.50 = 50%）")
     parser.add_argument("--weekly-step", type=float, default=0.05, help="提前定期定額每週買進比例（0.05 = 5%）")
     parser.add_argument("--cci", type=float, default=-100.0, help="CCI 啟動門檻")
     parser.add_argument("--use-cape", action="store_true", help="改用 Shiller CAPE")
@@ -284,6 +291,7 @@ def main() -> None:
     res = run_backtest(
         aligned,
         backtest_years=args.years,
+        core_alloc=args.core_alloc,
         weekly_step=args.weekly_step,
         cci_threshold=args.cci,
     )
