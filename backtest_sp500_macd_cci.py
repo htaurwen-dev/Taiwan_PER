@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-S&P 500 (SPY) 週線 MACD + 本益比偏低 / CCI < -100 提前進場回測程式
+S&P 500 (SPY) 週線 MACD + 提前進場定期定額策略回測程式
 資料來源：
 - SPY 日線還原 OHLC (yfinance，含配息與分割還原)
 - S&P 500 歷史本益比 (datasets/s-and-p-500 Shiller 月頻資料)
 
 交易規則（於每週五收盤計算訊號，無未來函數）：
-1. 空手時（0% 持股）：若出現「S&P 500 本益比 <= 滾動 P30」或「週線 CCI(20) < -100」，
-   提前進場買入部分倉位（預設 50%，可調整）。
-2. 週線 MACD(12, 26, 9) 黃金交叉（DIF 上穿 DEA）：加碼／買滿持股至 100%。
-3. 週線 MACD(12, 26, 9) 死亡交叉（DIF 下穿 DEA）：全部清倉出場（持股 0%，轉抱 2% 年息現金）。
+1. 空手且尚未啟動提前進場時：若出現「S&P 500 本益比 <= 滾動 P30」或「週線 CCI(20) < -100」，
+   啟動「提前進場定期定額」模式，並於當週買進 5% 倉位。
+2. 處於提前進場定期定額模式期間：每週持續買進 5% 倉位（上限 100%）。
+3. 週線 MACD(12, 26, 9) 黃金交叉（DIF 上穿 DEA）：買滿剩餘資金至 100% 持股。
+4. 週線 MACD(12, 26, 9) 死亡交叉（DIF 下穿 DEA）：全部清倉出場（持股 0%，重設提前進場狀態，轉抱 2% 年息現金）。
 同時對照「純週線 MACD 策略（無提前進場）」與「SPY 買進持有」。
 """
 
@@ -20,7 +21,6 @@ import csv
 import io
 import math
 import os
-from pathlib import Path
 from typing import Any
 from urllib.request import Request, urlopen
 
@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 
 SHILLER_CSV_URL = "https://raw.githubusercontent.com/datasets/s-and-p-500/main/data/data.csv"
-USER_AGENT = "sp500-macd-cci-backtester/1.0"
+USER_AGENT = "sp500-macd-cci-backtester/1.1"
 CASH_ANNUAL_RATE = 0.02
 
 
@@ -47,8 +47,7 @@ def fetch_shiller_pe(url: str = SHILLER_CSV_URL, use_cape: bool = False) -> pd.S
         val = cape if use_cape else (sp / earn if pd.notna(earn) and earn > 0 else np.nan)
         if d and pd.notna(val) and val > 0:
             data[d] = float(val)
-    s = pd.Series(data).sort_index()
-    return s
+    return pd.Series(data).sort_index()
 
 
 def compute_weekly_indicators(daily_df: pd.DataFrame) -> pd.DataFrame:
@@ -71,7 +70,6 @@ def compute_weekly_indicators(daily_df: pd.DataFrame) -> pd.DataFrame:
     weekly["DIF"] = dif
     weekly["DEA"] = dea
 
-    # 週線 CCI(20)
     tp = (weekly["High"] + weekly["Low"] + weekly["Close"]) / 3.0
     sma_tp = tp.rolling(20).mean()
     mad = tp.rolling(20).apply(lambda x: np.mean(np.abs(x - np.mean(x))), raw=True)
@@ -140,7 +138,7 @@ def calc_metrics(equity: list[float], weeks: int) -> dict[str, float]:
 def run_backtest(
     df: pd.DataFrame,
     backtest_years: int = 20,
-    early_alloc: float = 0.50,
+    weekly_step: float = 0.05,
     cci_threshold: float = -100.0,
 ) -> dict[str, Any]:
     bt_weeks = backtest_years * 52
@@ -152,7 +150,10 @@ def run_backtest(
 
     eq_hybrid = [10_000.0]
     pos_hybrid = 0.0
-    early_triggers = 0
+    early_dca_active = False
+
+    early_starts = 0
+    early_dca_weeks = 0
     pe_triggers = 0
     cci_triggers = 0
     golden_triggers = 0
@@ -185,32 +186,41 @@ def run_backtest(
             pos_macd_only = 0.0
 
         if is_death:
-            if pos_hybrid > 0:
+            if pos_hybrid > 0 or early_dca_active:
                 death_triggers += 1
             pos_hybrid = 0.0
+            early_dca_active = False
         elif is_golden or (i == 1 and difs[i] >= deas[i]):
             if pos_hybrid < 1.0:
                 golden_triggers += 1
             pos_hybrid = 1.0
-        elif pos_hybrid == 0.0:
-            pe_low = pd.notna(pes[i]) and pd.notna(p30s[i]) and pes[i] <= p30s[i]
-            cci_low = ccis[i] < cci_threshold
-            if pe_low or cci_low:
-                pos_hybrid = early_alloc
-                early_triggers += 1
-                if pe_low:
-                    pe_triggers += 1
-                if cci_low:
-                    cci_triggers += 1
+            early_dca_active = False
+        elif pos_hybrid < 1.0:
+            if early_dca_active:
+                pos_hybrid = min(1.0, pos_hybrid + weekly_step)
+                early_dca_weeks += 1
+            else:
+                pe_low = pd.notna(pes[i]) and pd.notna(p30s[i]) and pes[i] <= p30s[i]
+                cci_low = ccis[i] < cci_threshold
+                if pe_low or cci_low:
+                    early_dca_active = True
+                    pos_hybrid = min(1.0, pos_hybrid + weekly_step)
+                    early_starts += 1
+                    early_dca_weeks += 1
+                    if pe_low:
+                        pe_triggers += 1
+                    if cci_low:
+                        cci_triggers += 1
 
     weeks = len(valid) - 1
     return {
         "start_date": valid.index[0].strftime("%Y-%m-%d"),
         "end_date": valid.index[-1].strftime("%Y-%m-%d"),
         "weeks": weeks,
-        "early_alloc_pct": early_alloc * 100.0,
+        "weekly_step_pct": weekly_step * 100.0,
         "cci_threshold": cci_threshold,
-        "early_triggers": early_triggers,
+        "early_starts": early_starts,
+        "early_dca_weeks": early_dca_weeks,
         "pe_triggers": pe_triggers,
         "cci_triggers": cci_triggers,
         "golden_triggers": golden_triggers,
@@ -227,16 +237,16 @@ def format_report(res: dict[str, Any], use_cape: bool) -> str:
     b = res["bh"]
     pe_mode = "Shiller CAPE (PE10)" if use_cape else "Trailing P/E"
 
-    return f"""## S&P 500 (SPY) 週線 MACD + 提前進場策略・回測報告
+    return f"""## S&P 500 (SPY) 週線 MACD + 提前進場定期定額・回測報告
 
 - **回測期間**：`{res['start_date']}` ～ `{res['end_date']}`（共 `{res['weeks']}` 週 / 約 `{res['weeks']/52:.1f}` 年）
 - **進出場規則**：
-  - 提前進場（買入 `{res['early_alloc_pct']:.0f}%`）：空手時 `{pe_mode} ≤ 滾動 P30` **OR** `週線 CCI(20) < {res['cci_threshold']:.0f}`
-  - 滿倉條件：週線 `MACD(12,26,9) 黃金交叉` 買滿 `100%`
+  - 啟動提前定期定額：`{pe_mode} ≤ 滾動 P30` **OR** `週線 CCI(20) < {res['cci_threshold']:.0f}` → 每週買進 `{res['weekly_step_pct']:.1f}%`
+  - 買滿條件：週線 `MACD(12,26,9) 黃金交叉` 買滿剩餘資金至 `100%`
   - 出場條件：週線 `MACD(12,26,9) 死亡交叉` 全部清倉（轉抱 2% 年息現金）
-- **訊號觸發統計**：提前進場 `{res['early_triggers']}` 次（本益比 `{res['pe_triggers']}` 次／CCI `{res['cci_triggers']}` 次）｜MACD 金叉 `{res['golden_triggers']}` 次｜MACD 死叉 `{res['death_triggers']}` 次
+- **訊號統計**：啟動提前定期定額 `{res['early_starts']}` 次（共執行 `{res['early_dca_weeks']}` 週；本益比 `{res['pe_triggers']}` 次／CCI `{res['cci_triggers']}` 次）｜MACD 金叉 `{res['golden_triggers']}` 次｜MACD 死叉 `{res['death_triggers']}` 次
 
-| 績效指標（期初 $10,000） | 本策略（提前進場 + MACD） | 純週線 MACD（無提前進場） | SPY 買進持有 (Buy & Hold) |
+| 績效指標（期初 $10,000） | 本策略（提前定期定額 + MACD） | 純週線 MACD（無提前進場） | SPY 買進持有 (Buy & Hold) |
 | :--- | ---: | ---: | ---: |
 | 期末總資產 | **${h['final']:,.0f}** | ${m['final']:,.0f} | ${b['final']:,.0f} |
 | **總報酬率** | **{h['total_ret_pct']:+.2f}%** | {m['total_ret_pct']:+.2f}% | {b['total_ret_pct']:+.2f}% |
@@ -247,10 +257,10 @@ def format_report(res: dict[str, Any], use_cape: bool) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="S&P 500 週線 MACD + 本益比/CCI 提前進場回測")
+    parser = argparse.ArgumentParser(description="S&P 500 週線 MACD + 提前進場定期定額回測")
     parser.add_argument("--years", type=int, default=20, help="回測年數（預設 20 年）")
-    parser.add_argument("--early-alloc", type=float, default=0.50, help="提前進場買入比例（0.50 = 50%，1.0 = 100%）")
-    parser.add_argument("--cci", type=float, default=-100.0, help="CCI 提前進場門檻")
+    parser.add_argument("--weekly-step", type=float, default=0.05, help="提前定期定額每週買進比例（0.05 = 5%）")
+    parser.add_argument("--cci", type=float, default=-100.0, help="CCI 啟動門檻")
     parser.add_argument("--use-cape", action="store_true", help="改用 Shiller CAPE")
     parser.add_argument("--mock-mode", action="store_true", help="離線模擬測試模式")
     args = parser.parse_args()
@@ -274,7 +284,7 @@ def main() -> None:
     res = run_backtest(
         aligned,
         backtest_years=args.years,
-        early_alloc=args.early_alloc,
+        weekly_step=args.weekly_step,
         cci_threshold=args.cci,
     )
     report_md = format_report(res, use_cape=args.use_cape)
