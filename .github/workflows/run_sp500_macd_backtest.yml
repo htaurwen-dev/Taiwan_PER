@@ -1,0 +1,49 @@
+name: S&P 500 週線 MACD + 提前進場回測
+
+on:
+  workflow_dispatch:
+    inputs:
+      years:
+        description: '回測年數（例如 10、20、30）'
+        required: true
+        default: '20'
+      early_alloc:
+        description: '提前進場買入倉位比例（0.5 代表 50%，1.0 代表直接 100%）'
+        required: true
+        default: '0.5'
+      cci:
+        description: '週線 CCI 提前進場門檻'
+        required: true
+        default: '-100'
+      use_cape:
+        description: '是否改用 Shiller CAPE（true/false）'
+        required: true
+        default: 'false'
+
+jobs:
+  sp500-macd-backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 簽出程式碼 (Checkout)
+        uses: actions/checkout@v4
+
+      - name: 設定 Python 環境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安裝 yfinance 與 pandas
+        run: |
+          pip install --quiet yfinance pandas numpy
+
+      - name: 執行週線 MACD + 提前進場回測
+        run: |
+          CAPE_FLAG=""
+          if [ "${{ github.event.inputs.use_cape }}" = "true" ]; then
+            CAPE_FLAG="--use-cape"
+          fi
+          python3 backtest_sp500_macd_cci.py \
+            --years "${{ github.event.inputs.years }}" \
+            --early-alloc "${{ github.event.inputs.early_alloc }}" \
+            --cci "${{ github.event.inputs.cci }}" \
+            $CAPE_FLAG
