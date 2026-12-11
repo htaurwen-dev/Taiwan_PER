@@ -1,0 +1,45 @@
+name: S&P 500 本益比策略回測 (US Backtest)
+
+on:
+  workflow_dispatch:
+    inputs:
+      years:
+        description: '回測年數（例如 10、20、30）'
+        required: true
+        default: '20'
+      low_pct:
+        description: '策略 A 買進門檻百分位（例如 30 代表 P30）'
+        required: true
+        default: '30'
+      high_pct:
+        description: '策略 A/B 偏高門檻百分位（例如 75 代表 P75）'
+        required: true
+        default: '75'
+      use_cape:
+        description: '是否改用 Shiller CAPE (PE10)（true/false）'
+        required: true
+        default: 'false'
+
+jobs:
+  sp500-backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 簽出程式碼 (Checkout)
+        uses: actions/checkout@v4
+
+      - name: 設定 Python 環境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 執行 S&P 500 本益比回測
+        run: |
+          CAPE_FLAG=""
+          if [ "${{ github.event.inputs.use_cape }}" = "true" ]; then
+            CAPE_FLAG="--use-cape"
+          fi
+          python3 backtest_sp500_pe.py \
+            --years "${{ github.event.inputs.years }}" \
+            --low-pct "${{ github.event.inputs.low_pct }}" \
+            --high-pct "${{ github.event.inputs.high_pct }}" \
+            $CAPE_FLAG
