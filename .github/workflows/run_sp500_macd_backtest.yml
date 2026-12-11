@@ -7,10 +7,10 @@ on:
         description: '回測年數（例如 10、20、30）'
         required: true
         default: '20'
-      early_alloc:
-        description: '提前進場買入倉位比例（0.5 代表 50%，1.0 代表直接 100%）'
+      weekly_step:
+        description: '提前定期定額每週買進比例（0.05 代表每週 5%）'
         required: true
-        default: '0.5'
+        default: '0.05'
       cci:
         description: '週線 CCI 提前進場門檻'
         required: true
@@ -36,7 +36,7 @@ jobs:
         run: |
           pip install --quiet yfinance pandas numpy
 
-      - name: 執行週線 MACD + 提前進場回測
+      - name: 執行週線 MACD + 提前定期定額回測
         run: |
           CAPE_FLAG=""
           if [ "${{ github.event.inputs.use_cape }}" = "true" ]; then
@@ -44,6 +44,6 @@ jobs:
           fi
           python3 backtest_sp500_macd_cci.py \
             --years "${{ github.event.inputs.years }}" \
-            --early-alloc "${{ github.event.inputs.early_alloc }}" \
+            --weekly-step "${{ github.event.inputs.weekly_step }}" \
             --cci "${{ github.event.inputs.cci }}" \
             $CAPE_FLAG
